@@ -16,6 +16,11 @@ let otpVerificationMode = 'email'; // 'email' | 'totp' — modalità attiva sull
 let pendingVaultKeyRaw = null;
 let pendingEncryptedBlob = null;
 let pendingPersistLocally = false; // se true, al termine della verifica il blob va salvato anche in localStorage (ripristino da Drive)
+let activeSyncPromise = null;
+let activeAutoConnectPromise = null;
+let lastExpiredToastAt = 0;
+
+const DRIVE_UNSYNCED_KEY = 'dipavaultguard-unsynced';
 
 const LOCAL_STORAGE_KEY = 'dipavaultguard_vault';
 const SETTINGS_KEY = 'dipavaultguard_settings';
@@ -586,8 +591,8 @@ function cancelPostPasswordVerification() {
   refreshLoginQuickUnlockUI();
 }
 
-async function saveAndSync() {
-  if (!appVault.isUnlocked()) return;
+async function saveAndSync({ throwOnDriveError = false } = {}) {
+  if (!appVault.isUnlocked()) return false;
 
   try {
     // Non serve più la password in memoria: la vaultKey e l'involucro (envelope) sono già
@@ -598,10 +603,15 @@ async function saveAndSync() {
     const base64Data = arrayBufferToBase64(encryptedBlob);
     localStorage.setItem(LOCAL_STORAGE_KEY, base64Data);
 
-    // 2. Sync to Drive if connected
-    if (driveClient && driveClient.isAuthenticated()) {
+    // 2. Sync to Drive if connected (or try silent refresh if previously linked)
+    if (driveClient && (driveClient.hasActiveToken() || driveClient.wasPreviouslyConnected())) {
       UI.updateSyncStatus('syncing');
       try {
+        if (!driveClient.hasActiveToken() && driveClient.wasPreviouslyConnected()) {
+          await driveClient.silentRefresh();
+          UI.updateDriveSettingsUI();
+        }
+
         if (!currentVaultFileId) {
           const file = await driveClient.findVaultFile();
           if (file) {
@@ -615,16 +625,33 @@ async function saveAndSync() {
           const file = await driveClient.createVaultFile(encryptedBlob);
           currentVaultFileId = file.id;
         }
+        localStorage.removeItem(DRIVE_UNSYNCED_KEY);
         UI.updateSyncStatus('synced');
+        UI.updateLastSyncLabel();
+        UI.updateDriveSettingsUI();
+        return true;
       } catch (e) {
         console.error("Drive sync error:", e);
+        localStorage.setItem(DRIVE_UNSYNCED_KEY, 'true');
         UI.updateSyncStatus('error');
-    UI.showToast("Sincronizzazione non riuscita: " + (err.message || "verifica connessione"), "error", 6000);
+        UI.updateDriveSettingsUI();
+        if (throwOnDriveError) {
+          throw e;
+        }
+        UI.showToast(
+          "Salvato SOLO localmente! Drive non sincronizzato: tocca la nuvoletta in alto per riconnetterti.",
+          "warning",
+          6000
+        );
+        return false;
       }
     }
+    return true;
   } catch (err) {
+    if (throwOnDriveError) throw err;
     console.error("Error saving vault:", err);
     UI.showToast("Errore durante il salvataggio", "error");
+    return false;
   }
 }
 
@@ -644,30 +671,67 @@ async function checkTrulyOnline() {
   }
 }
 
-async function tryAutoSyncDrive(skipIfJustPersisted = false) {
+async function tryAutoSyncDrive(skipIfJustPersisted = false, { fromEditModal = false } = {}) {
   if (skipIfJustPersisted) return;
   if (!driveClient) return;
-  if (localStorage.getItem('dipavaultguard-autosync') === 'false') return;
-
-  const isOnline = await checkTrulyOnline();
-  if (!isOnline) {
-    const banner = document.getElementById('offline-warning-banner');
-    if (banner) banner.classList.remove('hidden');
-    return; // Don't even try to authenticate!
-  }
-
-  if (driveClient.hasActiveToken()) {
-    syncFromDrive();
-  } else {
-    try {
-      UI.showToast("Connessione automatica a Drive...", "info");
-      await driveClient.silentRefresh();
-      UI.showToast("Connessione automatica riuscita", "success");
-      syncFromDrive();
-    } catch (e) {
-      console.warn("Auto-connect blocked or failed", e);
-      UI.showToast("Connessione automatica a Drive fallita. Accedi manualmente dalle Impostazioni.", "warning");
+  if (localStorage.getItem('dipavaultguard-autosync') === 'false') {
+    if (localStorage.getItem(DRIVE_UNSYNCED_KEY) === 'true') {
+      UI.updateSyncStatus('error');
+    } else if (driveClient.hasActiveToken()) {
+      UI.updateSyncStatus('synced');
     }
+    return;
+  }
+  if (activeAutoConnectPromise) return activeAutoConnectPromise;
+
+  activeAutoConnectPromise = (async () => {
+    const isOnline = await checkTrulyOnline();
+    if (!isOnline) {
+      const banner = document.getElementById('offline-warning-banner');
+      if (banner) banner.classList.remove('hidden');
+      if (driveClient.wasPreviouslyConnected()) {
+        UI.updateSyncStatus('error');
+        UI.updateDriveSettingsUI();
+      }
+      return; // Don't even try to authenticate!
+    }
+
+    if (driveClient.hasActiveToken()) {
+      await syncFromDrive();
+    } else if (driveClient.wasPreviouslyConnected()) {
+      try {
+        if (!fromEditModal) {
+          UI.showToast("Connessione automatica a Drive...", "info", 2000);
+        }
+        await driveClient.silentRefresh();
+        UI.updateDriveSettingsUI();
+        if (!fromEditModal) {
+          UI.showToast("Connessione automatica riuscita", "success", 2000);
+        }
+        await syncFromDrive();
+      } catch (e) {
+        console.warn("Auto-connect blocked or failed", e);
+        UI.updateSyncStatus('error');
+        UI.updateDriveSettingsUI();
+        const now = Date.now();
+        if (!fromEditModal || (now - lastExpiredToastAt > 30000)) {
+          lastExpiredToastAt = now;
+          UI.showToast(
+            "Sessione Google Drive scaduta: tocca la nuvoletta in alto per riconnetterti.",
+            "warning",
+            6000
+          );
+        }
+      }
+    } else {
+      UI.updateSyncStatus('disconnected');
+    }
+  })();
+
+  try {
+    return await activeAutoConnectPromise;
+  } finally {
+    activeAutoConnectPromise = null;
   }
 }
 
@@ -685,7 +749,7 @@ function setupEventListeners() {
   });
 
   document.addEventListener('request-auto-sync', () => {
-    tryAutoSyncDrive();
+    tryAutoSyncDrive(false, { fromEditModal: true });
   });
 
   // Auto Lock
@@ -1144,31 +1208,37 @@ function setupEventListeners() {
       }
       try {
         await driveClient.authenticate();
+        UI.updateDriveSettingsUI();
         UI.showToast("Google Drive connesso", "success");
         await adoptRemoteOtpConfigIfPresent();
         await syncFromDrive(true);
       } catch (err) {
         console.error(err);
-        UI.showToast("Errore di connessione a Drive", "error");
+        UI.showToast("Errore di connessione a Drive: " + (err.message || "riprova"), "error", 6000);
       }
     });
   }
-  
+
+  // Header cloud icon button click
   const btnSync = document.getElementById('btn-sync');
   if (btnSync) {
     btnSync.addEventListener('click', async () => {
       if (!driveClient) {
         UI.showToast("Configura il Google Client ID nelle impostazioni", "warning");
+        UI.openSettings();
         return;
       }
-      if (!driveClient.isAuthenticated()) {
+      if (!driveClient.hasActiveToken()) {
         try {
           await driveClient.authenticate();
+          UI.updateDriveSettingsUI();
           UI.showToast("Connesso a Drive. Sincronizzazione in corso...", "info");
           await syncFromDrive();
         } catch (err) {
           console.error(err);
-          UI.showToast("Errore di connessione a Drive", "error");
+          UI.updateSyncStatus('error');
+          UI.updateDriveSettingsUI();
+          UI.showToast("Errore di connessione a Drive: " + (err.message || "riprova"), "error", 6000);
         }
       } else {
         UI.showToast("Sincronizzazione in corso...", "info");
@@ -1184,19 +1254,15 @@ function setupEventListeners() {
       if (!driveClient) return;
       if (driveClient.hasActiveToken()) {
         driveClient.signOut();
+        localStorage.removeItem(DRIVE_UNSYNCED_KEY);
+        UI.updateSyncStatus('disconnected');
+        UI.updateDriveSettingsUI();
         UI.showToast("Disconnesso da Drive", "info");
-        btnSettingsDriveToggle.textContent = 'Connetti';
-        const statusEl = document.getElementById('settings-drive-status');
-        if (statusEl) statusEl.textContent = 'Disconnesso';
-        document.querySelectorAll('.drive-connected-only').forEach(el => el.classList.add('hidden'));
       } else {
         try {
           await driveClient.authenticate();
           UI.showToast("Connesso a Drive", "success");
-          btnSettingsDriveToggle.textContent = 'Disconnetti';
-          const statusEl = document.getElementById('settings-drive-status');
-          if (statusEl) statusEl.textContent = `Connesso (${driveClient.userInfo?.email || ''})`;
-          document.querySelectorAll('.drive-connected-only').forEach(el => el.classList.remove('hidden'));
+          UI.updateDriveSettingsUI();
 
           // Se su Drive c'è già una configurazione OTP la adottiamo qui; altrimenti, se questo
           // dispositivo ne ha già una configurata localmente, la carichiamo su Drive.
@@ -1208,10 +1274,12 @@ function setupEventListeners() {
             driveClient.saveOtpConfigFile(EmailOTP.getConfig()).catch((err) => console.warn("Impossibile caricare la configurazione OTP su Drive:", err));
           }
 
-          syncFromDrive();
+          await syncFromDrive();
         } catch (e) {
           console.error(e);
-          UI.showToast("Errore di connessione", "error");
+          UI.updateSyncStatus(driveClient.wasPreviouslyConnected() ? 'error' : 'disconnected');
+          UI.updateDriveSettingsUI();
+          UI.showToast("Errore di connessione: " + (e.message || "riprova"), "error", 6000);
         }
       }
     });
@@ -1221,34 +1289,22 @@ function setupEventListeners() {
   const btnSyncNow = document.getElementById('btn-settings-sync-now');
   if (btnSyncNow) {
     btnSyncNow.addEventListener('click', async () => {
-      UI.showToast("Sincronizzazione in corso...", "info");
+      if (!driveClient) return;
       btnSyncNow.disabled = true;
       try {
+        if (!driveClient.hasActiveToken()) {
+          await driveClient.authenticate();
+          UI.updateDriveSettingsUI();
+        }
+        UI.showToast("Sincronizzazione in corso...", "info");
         await syncFromDrive();
       } catch (err) {
         console.error(err);
-        UI.showToast("Errore durante la sincronizzazione", "error");
+        UI.updateSyncStatus('error');
+        UI.updateDriveSettingsUI();
+        UI.showToast("Errore durante la sincronizzazione: " + (err.message || "riprova"), "error", 6000);
       } finally {
         btnSyncNow.disabled = false;
-      }
-    });
-  }
-
-  // Header cloud icon button click
-  const btnHeaderSync = document.getElementById('btn-sync');
-  if (btnHeaderSync) {
-    btnHeaderSync.addEventListener('click', async () => {
-      if (!driveClient || !driveClient.isAuthenticated()) {
-        UI.showToast("Google Drive non connesso. Apri le Impostazioni per connetterti.", "warning");
-        UI.openSettings();
-        return;
-      }
-      UI.showToast("Sincronizzazione in corso...", "info");
-      try {
-        await syncFromDrive();
-      } catch (err) {
-        console.error(err);
-        UI.showToast("Errore durante la sincronizzazione", "error");
       }
     });
   }
@@ -1291,6 +1347,9 @@ function setupEventListeners() {
           } else {
             driveClient = null;
           }
+          UI.setDriveClient(driveClient);
+          UI.updateDriveSettingsUI();
+          UI.updateSyncStatus('disconnected');
         }
         localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
       });
@@ -1322,6 +1381,8 @@ function setupEventListeners() {
       // Esegue il reset
       localStorage.removeItem(LOCAL_STORAGE_KEY);
       localStorage.removeItem(SECRET_KEY_STORAGE_KEY); // legata alla vecchia vaultKey, non ha più senso
+      localStorage.removeItem(DRIVE_UNSYNCED_KEY);
+      currentVaultFileId = null;
       TwoFactor.clearAllSecondFactors(); // le registrazioni 2FA proteggono la vecchia vaultKey
       appVault = new Vault();
       appPassword = null;
@@ -1681,6 +1742,7 @@ function setupEventListeners() {
       try {
         UI.showToast("Connessione a Google Drive in corso...", "info");
         await driveClient.authenticate();
+        UI.updateDriveSettingsUI();
         UI.showToast("Connesso a Google Drive", "success");
 
         // Adotta subito un'eventuale configurazione OTP salvata su Drive: se presente, anche
@@ -1693,6 +1755,9 @@ function setupEventListeners() {
         if (file) {
           currentVaultFileId = file.id;
           const remoteData = await driveClient.readVaultFile(file.id);
+          UI.updateSyncStatus('synced');
+          UI.updateLastSyncLabel();
+          UI.updateDriveSettingsUI();
           
           const pwd = await showPromptModal({
             title: 'Password principale',
@@ -1727,135 +1792,165 @@ function setupEventListeners() {
 }
 
 async function syncFromDrive(forceUnlockPrompt = false) {
-  if (!driveClient || !driveClient.isAuthenticated()) return;
-  UI.updateSyncStatus('syncing');
-  try {
-    const file = await driveClient.findVaultFile();
-    if (file) {
-      currentVaultFileId = file.id;
-      const remoteData = await driveClient.readVaultFile(file.id);
-      
-      if (forceUnlockPrompt && !appVault.isUnlocked()) {
-        // Just downloaded, need password to unlock
-        const pwd = await showPromptModal({
-          title: 'Password principale',
-          message: 'Inserisci la password principale per il vault di Drive:',
-          inputType: 'password'
-        });
-        if (pwd) {
-          try {
-            // Stessa protezione del login normale: se serve una verifica aggiuntiva (locale o
-            // secondo la configurazione appena scaricata da Drive), la password da sola non
-            // porta subito alla dashboard (mostra invece la schermata di verifica extra).
-            await unlockBlobWithPasswordAndVerification(pwd, remoteData, true);
-          } catch(e) {
-            console.error(e);
-            UI.showToast(e.message || "Password errata", "error");
-          }
-        }
-      } else if (appVault.isUnlocked()) {
-        // We are already unlocked. We should try to unlock remote data with same password to merge or overwrite.
-        // For simplicity in this version, we will overwrite local if remote is newer, or overwrite remote if local is newer.
-        // Usually, proper sync requires merging items. Here we just take the newest vault file.
-        // A better implementation would unpack remote and compare timestamps.
-        try {
-          const tempVault = new Vault();
-          let unlocked = false;
-          
-          if (appPassword) {
+  if (!driveClient || !driveClient.hasActiveToken()) return;
+  if (activeSyncPromise && !forceUnlockPrompt) {
+    return activeSyncPromise;
+  }
+
+  const runSync = async () => {
+    UI.updateSyncStatus('syncing');
+    try {
+      const file = await driveClient.findVaultFile();
+      if (file) {
+        currentVaultFileId = file.id;
+        const remoteData = await driveClient.readVaultFile(file.id);
+        
+        if (forceUnlockPrompt && !appVault.isUnlocked()) {
+          // Just downloaded, need password to unlock
+          const pwd = await showPromptModal({
+            title: 'Password principale',
+            message: 'Inserisci la password principale per il vault di Drive:',
+            inputType: 'password'
+          });
+          if (pwd) {
             try {
-              await tempVault.unlock(appPassword, remoteData);
-              unlocked = true;
-            } catch (e) { console.warn("Auto-unlock failed", e); }
-          } 
-          
-          if (!unlocked && appVault.vaultKeyRaw) {
-            try {
-              await tempVault.unlockWithVaultKey(appVault.vaultKeyRaw, remoteData);
-              unlocked = true;
-            } catch(e) { console.warn("VaultKey unlock failed", e); }
-          }
-          
-          if (!unlocked) {
-            const pwd = await showPromptModal({
-              title: 'Autorizzazione richiesta',
-              message: 'Per unire i dati da Google Drive serve la password principale (i due vault sono stati creati separatamente):',
-              inputType: 'password'
-            });
-            if (pwd) {
-              await tempVault.unlock(pwd, remoteData);
-              appPassword = pwd; // Save it for future merges in this session
-              unlocked = true;
+              // Stessa protezione del login normale: se serve una verifica aggiuntiva (locale o
+              // secondo la configurazione appena scaricata da Drive), la password da sola non
+              // porta subito alla dashboard (mostra invece la schermata di verifica extra).
+              await unlockBlobWithPasswordAndVerification(pwd, remoteData, true);
+            } catch(e) {
+              console.error(e);
+              UI.showToast(e.message || "Password errata", "error");
             }
           }
-          
-          if (!unlocked) throw new Error("Impossibile sbloccare il vault remoto");
-          
-          const localStats = appVault.getStats();
-          const remoteStats = tempVault.getStats();
-          const localTime = new Date(localStats.lastUpdated).getTime();
-          const remoteTime = new Date(remoteStats.lastUpdated).getTime();
-          
-          if (appVault.isTwoSecretKeyDerivationEnabled() && !tempVault.isTwoSecretKeyDerivationEnabled()) {
-             console.warn("Sync automatico da Drive saltato: il vault remoto non ha la protezione 2SKD attiva.");
-             UI.showToast("Trovata su Drive una versione del vault senza la protezione Secret Key: sync saltato per sicurezza.", "warning");
-          } else {
-             let hasChanges = false;
-             for (const id in tempVault.items) {
-               const rItem = tempVault.items[id];
-               const lItem = appVault.items[id];
-               if (!lItem) {
-                 appVault.items[id] = rItem;
-                 hasChanges = true;
-               } else {
-                 const rTime = new Date(rItem.updatedAt || rItem.createdAt || 0).getTime();
-                 const lTime = new Date(lItem.updatedAt || lItem.createdAt || 0).getTime();
-                 if (rTime > lTime) {
+        } else if (appVault.isUnlocked()) {
+          // We are already unlocked. We should try to unlock remote data with same password to merge or overwrite.
+          try {
+            const tempVault = new Vault();
+            let unlocked = false;
+            
+            if (appPassword) {
+              try {
+                await tempVault.unlock(appPassword, remoteData);
+                unlocked = true;
+              } catch (e) { console.warn("Auto-unlock failed", e); }
+            } 
+            
+            if (!unlocked && appVault.vaultKeyRaw) {
+              try {
+                await tempVault.unlockWithVaultKey(appVault.vaultKeyRaw, remoteData);
+                unlocked = true;
+              } catch(e) { console.warn("VaultKey unlock failed", e); }
+            }
+            
+            if (!unlocked) {
+              const pwd = await showPromptModal({
+                title: 'Autorizzazione richiesta',
+                message: 'Per unire i dati da Google Drive serve la password principale (i due vault sono stati creati separatamente):',
+                inputType: 'password'
+              });
+              if (pwd) {
+                await tempVault.unlock(pwd, remoteData);
+                appPassword = pwd; // Save it for future merges in this session
+                unlocked = true;
+              }
+            }
+            
+            if (!unlocked) throw new Error("Impossibile sbloccare il vault remoto");
+            
+            const localStats = appVault.getStats();
+            const remoteStats = tempVault.getStats();
+            const localTime = new Date(localStats.lastUpdated).getTime();
+            const remoteTime = new Date(remoteStats.lastUpdated).getTime();
+            
+            if (appVault.isTwoSecretKeyDerivationEnabled() && !tempVault.isTwoSecretKeyDerivationEnabled()) {
+               console.warn("Sync automatico da Drive saltato: il vault remoto non ha la protezione 2SKD attiva.");
+               UI.showToast("Trovata su Drive una versione del vault senza la protezione Secret Key: sync saltato per sicurezza.", "warning");
+            } else {
+               let hasChanges = false;
+               for (const id in tempVault.items) {
+                 const rItem = tempVault.items[id];
+                 const lItem = appVault.items[id];
+                 if (!lItem) {
                    appVault.items[id] = rItem;
+                   hasChanges = true;
+                 } else {
+                   const rTime = new Date(rItem.updatedAt || rItem.createdAt || 0).getTime();
+                   const lTime = new Date(lItem.updatedAt || lItem.createdAt || 0).getTime();
+                   if (rTime > lTime) {
+                     appVault.items[id] = rItem;
+                     hasChanges = true;
+                   }
+                 }
+               }
+               for (const cat of tempVault.categories) {
+                 if (!appVault.categories.includes(cat)) {
+                   appVault.categories.push(cat);
                    hasChanges = true;
                  }
                }
-             }
-             for (const cat of tempVault.categories) {
-               if (!appVault.categories.includes(cat)) {
-                 appVault.categories.push(cat);
-                 hasChanges = true;
+               let localIsNewer = localTime > remoteTime;
+               for (const id in appVault.items) {
+                  const lItem = appVault.items[id];
+                  const rItem = tempVault.items[id];
+                  if (!rItem) {
+                    localIsNewer = true;
+                    break;
+                  }
+                  const lTime = new Date(lItem.updatedAt || lItem.createdAt || 0).getTime();
+                  const rTime = new Date(rItem.updatedAt || rItem.createdAt || 0).getTime();
+                  if (lTime > rTime) {
+                    localIsNewer = true;
+                    break;
+                  }
                }
-             }
-             let localIsNewer = localTime > remoteTime;
-             for (const id in appVault.items) {
-                if (!tempVault.items[id]) {
-                  localIsNewer = true;
-                  break;
-                }
-             }
-             if (hasChanges) {
-               appVault.lastUpdated = new Date().toISOString();
-               await saveAndSync(); 
-               UI.renderItemList(appVault.getAllItems());
-               UI.renderCategories(appVault.getCategories(), null);
-               UI.showToast("Sincronizzazione completata: vault unito con successo!", "success");
-             } else if (localIsNewer) {
-               await saveAndSync();
-               UI.showToast("Sincronizzazione completata: dati locali caricati su Drive!", "success");
-             } else {
-               UI.showToast("Il Vault  gi perfettamente allineato!", "success");
-             }
+               if (hasChanges) {
+                 appVault.lastUpdated = new Date().toISOString();
+                 await saveAndSync({ throwOnDriveError: true }); 
+                 UI.renderItemList(appVault.getAllItems());
+                 UI.renderCategories(appVault.getCategories(), null);
+                 UI.showToast("Sincronizzazione completata: vault unito con successo!", "success");
+               } else if (localIsNewer) {
+                 await saveAndSync({ throwOnDriveError: true });
+                 UI.showToast("Sincronizzazione completata: dati locali caricati su Drive!", "success");
+               } else {
+                 localStorage.removeItem(DRIVE_UNSYNCED_KEY);
+                 UI.showToast("Il Vault è già perfettamente allineato!", "success");
+               }
+            }
+          } catch (e) {
+            if (e?.code === 'AUTH_EXPIRED') {
+              throw e;
+            }
+            console.warn("Merge fallito:", e);
+            UI.showToast("Impossibile unire i vault: password errata o dati non compatibili", "error");
+            throw e; // Rilancia per far fallire il try globale e mostrare la nuvola rossa
           }
-        } catch (e) {
-          console.warn("Merge fallito:", e);
-          UI.showToast("Impossibile unire i vault: password errata o dati non compatibili", "error");
-          throw e; // Rilancia per far fallire il try globale e mostrare la nuvola rossa
-        }      }
-    } else if (appVault.isUnlocked()) {
-      await saveAndSync();
+        }
+      } else if (appVault.isUnlocked()) {
+        await saveAndSync({ throwOnDriveError: true });
+        UI.showToast("Sincronizzazione completata: vault caricato su Drive!", "success");
+      }
+      UI.updateSyncStatus('synced');
+      UI.updateLastSyncLabel();
+      UI.updateDriveSettingsUI();
+    } catch (err) {
+      console.error("Sync error:", err);
+      UI.updateSyncStatus('error');
+      UI.updateDriveSettingsUI();
+      UI.showToast("Sincronizzazione non riuscita: " + (err.message || "verifica connessione"), "error", 6000);
     }
-    UI.updateSyncStatus('synced');
-    UI.updateLastSyncLabel();
-  } catch (err) {
-    console.error("Sync error:", err);
-    UI.updateSyncStatus('error');
-    UI.showToast("Sincronizzazione non riuscita: " + (err.message || "verifica connessione"), "error", 6000);
+  };
+
+  if (forceUnlockPrompt) {
+    return await runSync();
+  }
+
+  activeSyncPromise = runSync();
+  try {
+    return await activeSyncPromise;
+  } finally {
+    activeSyncPromise = null;
   }
 }
 function persistLocalVaultBlob(newBlobBytes) {

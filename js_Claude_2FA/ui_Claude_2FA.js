@@ -99,6 +99,10 @@ let autoLockTimerId = null;
 
 let _listenersRegistered = false;
 
+export function setDriveClient(driveClient) {
+  appDriveClient = driveClient;
+}
+
 export function initUI(vault, driveClient) {
   appVault = vault;
   appDriveClient = driveClient;
@@ -766,19 +770,7 @@ export function openSettings() {
     };
   }
   
-  if (appDriveClient && appDriveClient.isAuthenticated()) {
-    const email = appDriveClient.userInfo?.email || localStorage.getItem('dipavaultguard-drive-email') || '';
-    document.getElementById('settings-drive-status').textContent = `${STRINGS.connected}${email ? ' (' + email + ')' : ''}`;
-    document.getElementById('btn-settings-drive-toggle').textContent = STRINGS.disconnect;
-    document.querySelectorAll('.drive-connected-only').forEach(el => el.classList.remove('hidden'));
-    
-    const lastSync = appDriveClient.getLastSyncTime();
-    document.getElementById('settings-drive-last-sync').textContent = lastSync ? lastSync.toLocaleString('it-IT') : 'Mai';
-  } else {
-    document.getElementById('settings-drive-status').textContent = STRINGS.disconnected;
-    document.getElementById('btn-settings-drive-toggle').textContent = STRINGS.connect;
-    document.querySelectorAll('.drive-connected-only').forEach(el => el.classList.add('hidden'));
-  }
+  updateDriveSettingsUI();
 
   updateSecuritySettingsUI({
     biometricEnabled: isBiometricRegistered(),
@@ -861,31 +853,73 @@ export function updateSecuritySettingsUI({ biometricEnabled, totpEnabled }) {
   }
 }
 
+export function updateDriveSettingsUI() {
+  const statusEl = document.getElementById('settings-drive-status');
+  const toggleBtn = document.getElementById('btn-settings-drive-toggle');
+  const syncNowBtn = document.getElementById('btn-settings-sync-now');
+  if (!statusEl || !toggleBtn) return;
+
+  const email = appDriveClient?.userInfo?.email || localStorage.getItem('dipavaultguard-drive-email') || '';
+  const hasToken = !!(appDriveClient && typeof appDriveClient.hasActiveToken === 'function' && appDriveClient.hasActiveToken());
+  const wasLinked = !!(appDriveClient && typeof appDriveClient.wasPreviouslyConnected === 'function' && appDriveClient.wasPreviouslyConnected());
+
+  statusEl.classList.remove('text-danger', 'text-success', 'text-warning');
+
+  if (hasToken) {
+    statusEl.textContent = `${STRINGS.connected}${email ? ' (' + email + ')' : ''}`;
+    statusEl.classList.add('text-success');
+    toggleBtn.textContent = STRINGS.disconnect;
+    document.querySelectorAll('.drive-connected-only').forEach(el => el.classList.remove('hidden'));
+    if (syncNowBtn) syncNowBtn.textContent = STRINGS.syncNow;
+    updateLastSyncLabel();
+  } else if (wasLinked) {
+    statusEl.textContent = `Sessione scaduta${email ? ' (' + email + ')' : ''} — Riconnessione richiesta`;
+    statusEl.classList.add('text-danger');
+    toggleBtn.textContent = 'Riconnetti';
+    document.querySelectorAll('.drive-connected-only').forEach(el => el.classList.remove('hidden'));
+    if (syncNowBtn) syncNowBtn.textContent = 'Riconnetti e sincronizza';
+    updateLastSyncLabel();
+  } else {
+    statusEl.textContent = STRINGS.disconnected;
+    toggleBtn.textContent = STRINGS.connect;
+    document.querySelectorAll('.drive-connected-only').forEach(el => el.classList.add('hidden'));
+    if (syncNowBtn) syncNowBtn.textContent = STRINGS.syncNow;
+  }
+}
+
 export function updateSyncStatus(status) {
   const icon = document.getElementById('sync-icon');
   if (!icon) return;
-  
+  const btn = icon.parentElement;
+
   switch(status) {
     case 'synced':
       icon.innerHTML = '<use href="#icon-cloud"></use>';
-      icon.parentElement.classList.remove('text-danger', 'text-warning');
-      icon.parentElement.classList.add('text-success');
+      icon.classList.remove('icon-spin');
+      btn.classList.remove('text-danger', 'text-warning');
+      btn.classList.add('text-success');
+      btn.title = 'Sincronizzato con Google Drive (clicca per sincronizzare ora)';
       break;
     case 'syncing':
       icon.innerHTML = '<use href="#icon-refresh"></use>';
-      icon.parentElement.classList.remove('text-danger', 'text-success');
-      icon.parentElement.classList.add('text-warning');
-      // add spin class?
+      icon.classList.add('icon-spin');
+      btn.classList.remove('text-danger', 'text-success');
+      btn.classList.add('text-warning');
+      btn.title = 'Sincronizzazione in corso...';
       break;
     case 'error':
       icon.innerHTML = '<use href="#icon-cloud"></use>';
-      icon.parentElement.classList.remove('text-success', 'text-warning');
-      icon.parentElement.classList.add('text-danger');
+      icon.classList.remove('icon-spin');
+      btn.classList.remove('text-success', 'text-warning');
+      btn.classList.add('text-danger');
+      btn.title = 'Errore o sessione Google Drive scaduta — clicca per riconnettere e sincronizzare';
       break;
     case 'disconnected':
     default:
       icon.innerHTML = '<use href="#icon-cloud"></use>';
-      icon.parentElement.classList.remove('text-success', 'text-warning', 'text-danger');
+      icon.classList.remove('icon-spin');
+      btn.classList.remove('text-success', 'text-warning', 'text-danger');
+      btn.title = 'Google Drive disconnesso — clicca per connettere';
       break;
   }
 }

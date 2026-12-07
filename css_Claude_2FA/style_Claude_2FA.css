@@ -78,6 +78,15 @@ ul { list-style: none; }
 .btn-sm { padding: 0.25rem 0.5rem; font-size: 0.875rem; }
 .btn-icon { padding: 0.5rem; border-radius: 50%; color: var(--text-secondary); transition: var(--transition); }
 .btn-icon:hover { background: var(--border); color: var(--text-primary); }
+/* Permette alle classi di stato (es. nuvoletta sync verde/arancione/rossa) di prevalere su .btn-icon */
+.btn-icon.text-success { color: var(--success); }
+.btn-icon.text-warning { color: var(--warning); }
+.btn-icon.text-danger { color: var(--danger); }
+.btn-icon.text-primary { color: var(--primary); }
+.btn-icon.text-success:hover { color: var(--success); }
+.btn-icon.text-warning:hover { color: var(--warning); }
+.btn-icon.text-danger:hover { color: var(--danger); }
+.icon-spin { animation: spin 1s linear infinite; }
 
 /* Forms */
 .form-group { margin-bottom: 1rem; }
