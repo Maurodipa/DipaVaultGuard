@@ -770,7 +770,18 @@ export function openSettings() {
     };
   }
   
-  updateDriveSettingsUI();
+  const autosyncEnabled = localStorage.getItem('dipavaultguard-autosync') !== 'false';
+  const needsAutoReconnect = !!(
+    appDriveClient &&
+    !appDriveClient.hasActiveToken() &&
+    appDriveClient.wasPreviouslyConnected() &&
+    autosyncEnabled
+  );
+
+  updateDriveSettingsUI({ reconnecting: needsAutoReconnect });
+  if (needsAutoReconnect) {
+    document.dispatchEvent(new CustomEvent('request-auto-reconnect'));
+  }
 
   updateSecuritySettingsUI({
     biometricEnabled: isBiometricRegistered(),
@@ -853,7 +864,7 @@ export function updateSecuritySettingsUI({ biometricEnabled, totpEnabled }) {
   }
 }
 
-export function updateDriveSettingsUI() {
+export function updateDriveSettingsUI({ reconnecting = false } = {}) {
   const statusEl = document.getElementById('settings-drive-status');
   const toggleBtn = document.getElementById('btn-settings-drive-toggle');
   const syncNowBtn = document.getElementById('btn-settings-sync-now');
@@ -862,6 +873,7 @@ export function updateDriveSettingsUI() {
   const email = appDriveClient?.userInfo?.email || localStorage.getItem('dipavaultguard-drive-email') || '';
   const hasToken = !!(appDriveClient && typeof appDriveClient.hasActiveToken === 'function' && appDriveClient.hasActiveToken());
   const wasLinked = !!(appDriveClient && typeof appDriveClient.wasPreviouslyConnected === 'function' && appDriveClient.wasPreviouslyConnected());
+  const isRefreshingNow = reconnecting || !!(appDriveClient && typeof appDriveClient.isRefreshing === 'function' && appDriveClient.isRefreshing());
 
   statusEl.classList.remove('text-danger', 'text-success', 'text-warning');
 
@@ -872,8 +884,15 @@ export function updateDriveSettingsUI() {
     document.querySelectorAll('.drive-connected-only').forEach(el => el.classList.remove('hidden'));
     if (syncNowBtn) syncNowBtn.textContent = STRINGS.syncNow;
     updateLastSyncLabel();
+  } else if (wasLinked && isRefreshingNow) {
+    statusEl.textContent = `Tentativo di riconnessione automatica${email ? ' (' + email + ')' : ''}...`;
+    statusEl.classList.add('text-warning');
+    toggleBtn.textContent = 'Riconnetti';
+    document.querySelectorAll('.drive-connected-only').forEach(el => el.classList.remove('hidden'));
+    if (syncNowBtn) syncNowBtn.textContent = 'Riconnetti e sincronizza';
+    updateLastSyncLabel();
   } else if (wasLinked) {
-    statusEl.textContent = `Sessione scaduta${email ? ' (' + email + ')' : ''} — Riconnessione richiesta`;
+    statusEl.textContent = `Riconnessione automatica non riuscita${email ? ' (' + email + ')' : ''} — Riconnessione manuale necessaria`;
     statusEl.classList.add('text-danger');
     toggleBtn.textContent = 'Riconnetti';
     document.querySelectorAll('.drive-connected-only').forEach(el => el.classList.remove('hidden'));

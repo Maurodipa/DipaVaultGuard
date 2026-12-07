@@ -608,6 +608,7 @@ async function saveAndSync({ throwOnDriveError = false } = {}) {
       UI.updateSyncStatus('syncing');
       try {
         if (!driveClient.hasActiveToken() && driveClient.wasPreviouslyConnected()) {
+          UI.updateDriveSettingsUI({ reconnecting: true });
           await driveClient.silentRefresh();
           UI.updateDriveSettingsUI();
         }
@@ -639,7 +640,7 @@ async function saveAndSync({ throwOnDriveError = false } = {}) {
           throw e;
         }
         UI.showToast(
-          "Salvato SOLO localmente! Drive non sincronizzato: tocca la nuvoletta in alto per riconnetterti.",
+          "Salvato SOLO localmente! Riconnessione automatica a Drive non riuscita: è necessaria una riconnessione manuale (tocca la nuvoletta in alto).",
           "warning",
           6000
         );
@@ -671,7 +672,7 @@ async function checkTrulyOnline() {
   }
 }
 
-async function tryAutoSyncDrive(skipIfJustPersisted = false, { fromEditModal = false } = {}) {
+async function tryAutoSyncDrive(skipIfJustPersisted = false, { fromEditModal = false, isAutoReconnect = false } = {}) {
   if (skipIfJustPersisted) return;
   if (!driveClient) return;
   if (localStorage.getItem('dipavaultguard-autosync') === 'false') {
@@ -680,14 +681,15 @@ async function tryAutoSyncDrive(skipIfJustPersisted = false, { fromEditModal = f
     } else if (driveClient.hasActiveToken()) {
       UI.updateSyncStatus('synced');
     }
+    UI.updateDriveSettingsUI();
     return;
   }
   if (activeAutoConnectPromise) return activeAutoConnectPromise;
 
   activeAutoConnectPromise = (async () => {
     const isOnline = await checkTrulyOnline();
+    const banner = document.getElementById('offline-warning-banner');
     if (!isOnline) {
-      const banner = document.getElementById('offline-warning-banner');
       if (banner) banner.classList.remove('hidden');
       if (driveClient.wasPreviouslyConnected()) {
         UI.updateSyncStatus('error');
@@ -695,18 +697,25 @@ async function tryAutoSyncDrive(skipIfJustPersisted = false, { fromEditModal = f
       }
       return; // Don't even try to authenticate!
     }
+    if (banner) banner.classList.add('hidden');
 
     if (driveClient.hasActiveToken()) {
       await syncFromDrive();
     } else if (driveClient.wasPreviouslyConnected()) {
       try {
+        UI.updateSyncStatus('syncing');
+        UI.updateDriveSettingsUI({ reconnecting: true });
         if (!fromEditModal) {
-          UI.showToast("Connessione automatica a Drive...", "info", 2000);
+          UI.showToast(
+            isAutoReconnect ? "Riconnessione automatica a Google Drive..." : "Connessione automatica a Drive...",
+            "info",
+            2500
+          );
         }
         await driveClient.silentRefresh();
         UI.updateDriveSettingsUI();
         if (!fromEditModal) {
-          UI.showToast("Connessione automatica riuscita", "success", 2000);
+          UI.showToast("Riconnessione automatica a Drive riuscita!", "success", 2500);
         }
         await syncFromDrive();
       } catch (e) {
@@ -717,7 +726,7 @@ async function tryAutoSyncDrive(skipIfJustPersisted = false, { fromEditModal = f
         if (!fromEditModal || (now - lastExpiredToastAt > 30000)) {
           lastExpiredToastAt = now;
           UI.showToast(
-            "Sessione Google Drive scaduta: tocca la nuvoletta in alto per riconnetterti.",
+            "Riconnessione automatica a Google Drive non riuscita. È necessaria una riconnessione manuale (tocca la nuvoletta in alto o Impostazioni).",
             "warning",
             6000
           );
@@ -750,6 +759,37 @@ function setupEventListeners() {
 
   document.addEventListener('request-auto-sync', () => {
     tryAutoSyncDrive(false, { fromEditModal: true });
+  });
+
+  document.addEventListener('request-auto-reconnect', () => {
+    tryAutoSyncDrive(false, { isAutoReconnect: true });
+  });
+
+  // Se la scheda torna visibile dopo essere rimasta in background e il token Drive è scaduto,
+  // tenta subito la riconnessione automatica prima di chiedere interventi manuali.
+  document.addEventListener('visibilitychange', () => {
+    if (
+      document.visibilityState === 'visible' &&
+      appVault.isUnlocked() &&
+      driveClient &&
+      !driveClient.hasActiveToken() &&
+      driveClient.wasPreviouslyConnected()
+    ) {
+      tryAutoSyncDrive(false, { isAutoReconnect: true });
+    }
+  });
+
+  // Quando torna la connessione di rete mentre il vault è sbloccato, ritenta subito
+  // riconnessione automatica e sincronizzazione.
+  window.addEventListener('online', () => {
+    if (
+      appVault.isUnlocked() &&
+      driveClient &&
+      driveClient.wasPreviouslyConnected() &&
+      (!driveClient.hasActiveToken() || localStorage.getItem(DRIVE_UNSYNCED_KEY) === 'true')
+    ) {
+      tryAutoSyncDrive(false, { isAutoReconnect: true });
+    }
   });
 
   // Auto Lock

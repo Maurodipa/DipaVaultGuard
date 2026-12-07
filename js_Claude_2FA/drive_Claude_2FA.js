@@ -20,7 +20,9 @@ export class GoogleDriveClient {
     this._rejectAuth = null;
     this._fetchUserInfoOnAuth = false;
     this._authTimeoutId = null;
+    this._proactiveRefreshTimerId = null;
     this._refreshPromise = null;
+    this._interactiveAuthPromise = null;
   }
 
   _clearPendingAuthCallbacks() {
@@ -32,12 +34,30 @@ export class GoogleDriveClient {
     this._rejectAuth = null;
   }
 
+  _clearProactiveRefreshTimer() {
+    if (this._proactiveRefreshTimerId) {
+      clearTimeout(this._proactiveRefreshTimerId);
+      this._proactiveRefreshTimerId = null;
+    }
+  }
+
+  _scheduleProactiveRefresh(expiresInSec) {
+    this._clearProactiveRefreshTimer();
+    const delayMs = Math.max(30000, (expiresInSec - 180) * 1000);
+    this._proactiveRefreshTimerId = setTimeout(() => {
+      if (this.wasPreviouslyConnected() && document.visibilityState === 'visible' && navigator.onLine) {
+        this.silentRefresh().catch(() => {});
+      }
+    }, delayMs);
+  }
+
   _markSynced() {
     this.lastSyncTime = new Date();
     localStorage.setItem(DRIVE_LAST_SYNC_KEY, this.lastSyncTime.toISOString());
   }
 
   invalidateToken() {
+    this._clearProactiveRefreshTimer();
     this.accessToken = null;
     this.tokenExpiresAt = 0;
   }
@@ -75,6 +95,7 @@ export class GoogleDriveClient {
             this.accessToken = tokenResponse.access_token;
             this.tokenExpiresAt = Date.now() + Math.max(30, expiresInSec - 60) * 1000;
             localStorage.setItem(DRIVE_CONNECTED_KEY, 'true');
+            this._scheduleProactiveRefresh(expiresInSec);
 
             if (resolveAuth) {
               if (shouldFetchUser) {
@@ -136,12 +157,12 @@ export class GoogleDriveClient {
     });
   }
 
-  async authenticate() {
+  authenticate() {
     if (!this.tokenClient) {
       this.init();
     }
 
-    return new Promise((resolve, reject) => {
+    const promise = new Promise((resolve, reject) => {
       if (!this.tokenClient) {
         reject(new Error("Google Identity Services non ancora pronto. Attendi qualche secondo e riprova."));
         return;
@@ -155,17 +176,45 @@ export class GoogleDriveClient {
       this._rejectAuth = reject;
       this._fetchUserInfoOnAuth = true;
 
-      this.tokenClient.requestAccessToken();
+      const email = localStorage.getItem(DRIVE_EMAIL_KEY);
+      if (email && this.wasPreviouslyConnected()) {
+        this.tokenClient.requestAccessToken({
+          prompt: '',
+          login_hint: email
+        });
+      } else {
+        this.tokenClient.requestAccessToken({
+          prompt: 'select_account'
+        });
+      }
     });
+
+    this._interactiveAuthPromise = promise;
+    const clearInteractive = () => {
+      if (this._interactiveAuthPromise === promise) {
+        this._interactiveAuthPromise = null;
+      }
+    };
+    promise.then(clearInteractive, clearInteractive);
+    return promise;
+  }
+
+  isRefreshing() {
+    return !!(this._refreshPromise || this._interactiveAuthPromise);
   }
 
   async silentRefresh() {
+    // Se l'utente ha già un popup di autenticazione aperto, non sovrascrivere le callback
+    // ma attendi quel flusso invece di interromperlo.
+    if (this._interactiveAuthPromise) {
+      return this._interactiveAuthPromise;
+    }
     if (this._refreshPromise) {
       return this._refreshPromise;
     }
 
     this._refreshPromise = (async () => {
-      const ready = await this._waitForTokenClient(5000);
+      const ready = await this._waitForTokenClient(6000);
       if (!ready || !this.tokenClient) {
         throw new Error("Google Identity Services non inizializzato");
       }
@@ -178,10 +227,11 @@ export class GoogleDriveClient {
         this._fetchUserInfoOnAuth = false;
 
         const email = localStorage.getItem(DRIVE_EMAIL_KEY);
-        this.tokenClient.requestAccessToken({
-          prompt: 'none',
-          login_hint: email || undefined
-        });
+        const opts = { prompt: 'none' };
+        if (email) {
+          opts.login_hint = email;
+        }
+        this.tokenClient.requestAccessToken(opts);
 
         this._authTimeoutId = setTimeout(() => {
           if (this._rejectAuth) {
@@ -189,7 +239,7 @@ export class GoogleDriveClient {
             this._clearPendingAuthCallbacks();
             rej(new Error("Timeout silentRefresh"));
           }
-        }, 5000);
+        }, 8000);
       });
     })();
 
@@ -249,7 +299,7 @@ export class GoogleDriveClient {
         console.warn("silentRefresh fallito:", e);
       }
     }
-    const err = new Error("Sessione Google Drive non attiva o scaduta. Tocca la nuvoletta in alto o riconnetti nelle Impostazioni.");
+    const err = new Error("Riconnessione automatica a Google Drive non riuscita: è necessaria una riconnessione manuale.");
     err.code = 'AUTH_EXPIRED';
     throw err;
   }
@@ -271,14 +321,14 @@ export class GoogleDriveClient {
       try {
         await this.silentRefresh();
       } catch (refreshErr) {
-        const authErr = new Error("Sessione Google Drive scaduta: tocca la nuvoletta in alto o riconnetti nelle Impostazioni.");
+        const authErr = new Error("Riconnessione automatica a Google Drive non riuscita: è necessaria una riconnessione manuale.");
         authErr.code = 'AUTH_EXPIRED';
         throw authErr;
       }
       response = await fetch(url, { ...options, headers: buildHeaders() });
       if (response.status === 401) {
         this.invalidateToken();
-        const authErr = new Error("Sessione Google Drive scaduta: tocca la nuvoletta in alto o riconnetti nelle Impostazioni.");
+        const authErr = new Error("Riconnessione automatica a Google Drive non riuscita: è necessaria una riconnessione manuale.");
         authErr.code = 'AUTH_EXPIRED';
         throw authErr;
       }
